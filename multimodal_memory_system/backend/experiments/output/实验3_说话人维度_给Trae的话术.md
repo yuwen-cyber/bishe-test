@@ -89,6 +89,7 @@ speaker_id: str = Form(None, description="说话人/角色编号，缺省记为 
 ### Step 7 真值重建 + 评测 `backend\experiments\build_speaker_queries.py`
 
 - 读 `query_set.json` 中 12 条"结构化精确查询"：9 条形如「userXXX + 情绪」，3 条形如「某场景 + 情绪」。
+- **真值必须用库内已回填的 `speaker_id` 实查**（`WHERE c.speaker_id IN (...)`），**禁止用 `(id-1)%20+1` 这类 id 公式推算**：已核实 DB 的插入顺序与数据集 `segment_id` 顺序不一致，数据集第 438 条是最先入库的（`segments.id=1`），此后 `db 2~438 = raw 1~437`、`db 439~700 = raw 439~700`。按公式算会在这 1 条上算错角色，进而把 q4 的真值算错。
 - 9 条角色类：真值改为**全集** = `speakers=[userXXX] AND emotion=该情绪` 的全部片段。
   已知 q4（user020/愤怒）原真值 `[480, 520, 550]` 中 550 属于 user010，正确全集应为 `[60, 160, 480, 500, 520, 540]`（6 条）——**以脚本实算为准，不要硬编码**。
 - 3 条场景类：DB 无 `scenario` 字段，继续沿用原真值并在报告里注明口径。
@@ -116,7 +117,7 @@ speaker_id: str = Form(None, description="说话人/角色编号，缺省记为 
 
 1. `SELECT speaker_id, COUNT(*) FROM conversations WHERE speaker_id IS NOT NULL GROUP BY speaker_id` → 20 组，合计 700。
 2. `GET /api/structured/search?speakers=user003&emotions=悲伤` → 返回集合 == 新真值全集，且每条 `speaker_id=user003`。
-3. `GET /api/structured/search?speakers=user020&emotions=愤怒` → 6 条（id 允许按偏移 ±1 换算）。
+3. `GET /api/structured/search?speakers=user020&emotions=愤怒` → 6 条（以库内 `speaker_id` 实查的集合为准，不用 id 公式换算）。
 4. 12 条结构化查询的 `完全一致` 全为 true。
 5. 不传 `speakers` 的 10 条随机查询，结果与改动前逐条一致（附对比脚本与输出）。
 6. `backfill_speaker.py` 第二次执行输出"无变化"。
@@ -136,3 +137,28 @@ speaker_id: str = Form(None, description="说话人/角色编号，缺省记为 
 - 归属来自**数据集构建时**的原始文件 `raw_segments.txt`，与查询真值无关，不存在"按答案倒推"。
 - 规则 `(segment_id-1)%20+1` 在全量 699 条上零例外，且与 9 条查询的真值互相吻合 8/9（唯一不吻合的 q4 恰好证明原始真值有 1 条错标，应修正）。
 - 回填后这 12 条查询从"不可判定"变为"可判定"，投影到论文里就是：**实验 3 的有效查询从 38 条恢复到 50 条，不再需要剔除**。
+
+---
+
+## 九、Step 1~3 独立校验结论（不靠 Trae 的自证日志）
+
+校验方式：只用只读脚本，把 `raw_segments.txt` 用 `raw_decode` 循环解析成 700 条（含按文件顺序恢复的第 438 条），再与库内 700 行做**逐条文本相似度反查 + 结构相位检验**，脚本为 `experiments\_check_speaker_backfill.py`、`_check_speaker_phase.py`、`_check_speaker_phase2.py`、`_check_speaker_boundary.py`。
+
+结论：
+
+| 检查项 | 结果 |
+| --- | --- |
+| 库内行数 / id 连续性 | 700 行，id 1~700 连续无空洞 |
+| speaker 分组 | 20 组，合计 700 条，每组**恰好 35 条** |
+| 每条归属与"相似度最佳匹配到的原始记录"角色是否一致 | 700/700 一致，冲突 0 |
+| 噪声段（701 之后） | 全部 NULL，未被编造归属 |
+| 幂等 | 二次执行"写入 0 / 未变化 700" |
+
+一个必须记住的结构事实：**DB 插入顺序 ≠ 数据集 `segment_id` 顺序**。数据集第 438 条（`segment_id` 被写成字符串 `"user018"` 的那条）是最先入库的，占用 `segments.id=1`；之后 `db 2~438` 对应 `raw 1~437`，`db 439~700` 对应 `raw 439~700`。这解释了两件事：
+
+1. "相位从 db=2 起是 user001" 与 "db=700 是 user020" 看似矛盾，其实是这条乱序记录造成的分段相位，不是错标；`db=1 = user018` 是正确的。
+2. 任何按 id 推算角色的公式都会在这 1 条上算错，所以 **Step 7 必须实查 `speaker_id`，不能推算**。
+
+关于"找不到对应文本 395 条"：库内 `asr_text` 是 FunASR 对音频的真实识别结果，不是数据集脚本原文（标点、语气词有微差，例如 `硬撑表面` vs `硬撑，表面`），因此用"文本完全相同"只能覆盖 305 条。**"完全相同"不能作为全量校验手段**，Trae 日志里的"与数据集 user_id 不一致 0"是自己写入值与自己的映射再比对，属自证；上面的相似度 + 相位 + 分组 35 条三重校验才是独立证据。
+
+结论：**Step 1~3 通过，可进入 Step 4。**
